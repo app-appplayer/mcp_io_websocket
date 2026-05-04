@@ -21,6 +21,8 @@ import 'dart:convert';
 import 'package:mcp_bundle/mcp_bundle.dart';
 import 'package:mcp_io/mcp_io.dart';
 
+import 'heartbeat/heartbeat.dart';
+import 'reconnect/reconnector.dart';
 import 'websocket_transport.dart';
 
 class WebSocketIoAdapter extends AdapterBase {
@@ -28,34 +30,72 @@ class WebSocketIoAdapter extends AdapterBase {
   final Uri endpoint;
   final WebSocketTransport _transport;
 
+  /// Optional heartbeat. When non-null the adapter starts ping/pong on
+  /// `connect()` and stops on `disconnect()`. Caller wires the
+  /// `onPing` callback (typically `transport.sendBinary([0x09, ...])`
+  /// or vendor-specific application-layer ping).
+  final Heartbeat? heartbeat;
+
+  /// Optional reconnect coordinator. When non-null `connect()` retries
+  /// through the configured backoff on transport-open failure.
+  final Reconnector? reconnector;
+
   IoConnectionState _state = IoConnectionState.disconnected;
 
   WebSocketIoAdapter({
     required this.deviceId,
     required this.endpoint,
     required WebSocketTransport transport,
+    this.heartbeat,
+    this.reconnector,
     AdapterManifest? manifest,
   })  : _transport = transport,
         super(manifest: manifest ?? _defaultManifest);
 
   static final AdapterManifest _defaultManifest = AdapterManifest(
     adapterId: 'mcp_io_websocket',
-    adapterVersion: '0.1.0',
+    adapterVersion: '0.2.0',
     contractVersionRange: '>=0.1.0 <1.0.0',
     displayName: 'WebSocket Adapter',
-    description: 'Generic WebSocket adapter (text + binary frames).',
+    description:
+        'WebSocket adapter — text/binary frames, RFC 6455 close codes '
+        '(1000~1015 + 4xxx) → IoError, heartbeat (ping/pong + timeout), '
+        'reconnector with exponential backoff + jitter.',
+    capabilities: const [
+      CapabilityDescriptor(action: 'ws.send_text', safetyClass: SafetyClass.guarded),
+      CapabilityDescriptor(action: 'ws.send_binary', safetyClass: SafetyClass.guarded),
+      CapabilityDescriptor(action: 'ws.subscribe', safetyClass: SafetyClass.safe),
+    ],
   );
 
   // === Lifecycle ===
 
   @override
   Future<void> connect() async {
-    await _transport.open(endpoint);
+    final r = reconnector;
+    if (r == null) {
+      await _transport.open(endpoint);
+    } else {
+      r.reset();
+      final ok = await r.run(() async {
+        try {
+          await _transport.open(endpoint);
+          return true;
+        } on Object {
+          return false;
+        }
+      });
+      if (!ok) {
+        throw StateError('connect.failed: reconnector exhausted');
+      }
+    }
     _state = IoConnectionState.connected;
+    heartbeat?.start();
   }
 
   @override
   Future<void> disconnect() async {
+    await heartbeat?.stop();
     await _transport.close();
     _state = IoConnectionState.disconnected;
   }
@@ -98,29 +138,36 @@ class WebSocketIoAdapter extends AdapterBase {
   Future<CommandResult> execute(Command command) async {
     try {
       switch (command.action) {
+        // Legacy generic send (BC pre-0.2.0).
         case 'send':
-          final message = command.args['message'];
-          if (message == null) {
+          return await _send(command);
+
+        // 0.2.0 capability ids.
+        case 'ws.send_text':
+          {
+            final message = command.args['message'];
+            if (message is! String) {
+              return _argError('ws.send_text requires String message');
+            }
+            await _transport.sendText(message);
             return CommandResult(
-              status: CommandStatus.rejected,
-              error: IoError(
-                code: 'exec.invalid_args',
-                message: 'send requires args["message"]',
-                timestamp: DateTime.now(),
-              ),
+              status: CommandStatus.completed,
+              result: {'target': command.target, 'bytes': message.length},
             );
           }
-          if (message is String) {
-            await _transport.sendText(message);
-          } else if (message is List<int>) {
-            await _transport.sendBinary(message);
-          } else {
-            await _transport.sendText(jsonEncode(message));
+        case 'ws.send_binary':
+          {
+            final data = command.args['data'];
+            if (data is! List<int>) {
+              return _argError('ws.send_binary requires List<int> data');
+            }
+            await _transport.sendBinary(data);
+            return CommandResult(
+              status: CommandStatus.completed,
+              result: {'target': command.target, 'bytes': data.length},
+            );
           }
-          return CommandResult(
-            status: CommandStatus.completed,
-            result: {'target': command.target},
-          );
+
         default:
           return CommandResult(
             status: CommandStatus.rejected,
@@ -138,6 +185,33 @@ class WebSocketIoAdapter extends AdapterBase {
       );
     }
   }
+
+  Future<CommandResult> _send(Command command) async {
+    final message = command.args['message'];
+    if (message == null) {
+      return _argError('send requires args["message"]');
+    }
+    if (message is String) {
+      await _transport.sendText(message);
+    } else if (message is List<int>) {
+      await _transport.sendBinary(message);
+    } else {
+      await _transport.sendText(jsonEncode(message));
+    }
+    return CommandResult(
+      status: CommandStatus.completed,
+      result: {'target': command.target},
+    );
+  }
+
+  CommandResult _argError(String reason) => CommandResult(
+        status: CommandStatus.rejected,
+        error: IoError(
+          code: 'exec.invalid_args',
+          message: reason,
+          timestamp: DateTime.now(),
+        ),
+      );
 
   @override
   Stream<PayloadEnvelope> subscribe(TopicSpec spec) {
