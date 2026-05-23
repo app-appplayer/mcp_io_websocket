@@ -1,6 +1,6 @@
 name: mcp_io_websocket
 description: WebSocket adapter for mcp_io. Text/binary frame pub/sub with optional JSON topic filtering.
-version: 0.2.0
+version: 0.2.1
 homepage: https://app-appplayer.github.io/makemind
 repository: https://github.com/app-appplayer/mcp_io_websocket
 issue_tracker: https://github.com/app-appplayer/mcp_io_websocket/issues
@@ -16,8 +16,8 @@ environment:
   sdk: ^3.7.2
 
 dependencies:
-  mcp_io: ^0.2.0
-  mcp_bundle: ^0.3.0
+  mcp_io: ^0.2.1
+  mcp_bundle: ^0.4.0
   meta: ^1.15.0
 
 dev_dependencies:
